@@ -33,7 +33,7 @@ on:
 jobs:
   build:
     name: Build (${{ github.event.inputs.mode || 'unsigned' }})
-    runs-on: macos-14
+    runs-on: macos-15   # macos-14 镜像已于 2026-11-02 退役，新任务会直接被取消
     timeout-minutes: 40
 
     steps:
@@ -62,7 +62,7 @@ jobs:
       - name: Select Xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: "15.4"
+          xcode-version: "latest-stable"
 
       - name: Show toolchain
         run: |
