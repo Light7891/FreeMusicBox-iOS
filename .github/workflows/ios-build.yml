@@ -1,0 +1,212 @@
+name: Build IPA
+
+# 用法：
+#   1) 推送到 main 自动构建（public 仓库的 macOS 分钟数免费）
+#   2) 也可 Actions → Build IPA → Run workflow 手动选模式：
+#      unsigned    → 不需要任何 Apple 账号，产出「未签名 ipa」，交给爱思助手 / Sideloadly / AltStore 自签安装
+#      development → 用 Apple ID 开发证书签名（免费证书 7 天有效）
+#      ad-hoc      → 付费账号 + 已注册设备 UDID，1 年有效
+#      app-store   → 付费账号，导出上架用 ipa
+#   3) 构建成功后 ipa 自动挂到 GitHub Release（手机浏览器直接下载）
+
+permissions:
+  contents: write   # 构建完把 ipa 挂到 Release，手机直接下
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "unsigned / development / ad-hoc / app-store"
+        required: true
+        default: "unsigned"
+        type: choice
+        options:
+          - unsigned
+          - development
+          - ad-hoc
+          - app-store
+  push:
+    branches: [ main ]
+    tags:
+      - "v*"
+
+jobs:
+  build:
+    name: Build (${{ github.event.inputs.mode || 'unsigned' }})
+    runs-on: macos-14
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check project layout
+        run: |
+          if [ ! -f FreeMusicBox.xcodeproj/project.pbxproj ]; then
+            echo "根目录没有 xcodeproj，尝试解包 zip…"
+            ZIP=$(ls -S *.zip 2>/dev/null | head -1 || true)
+            if [ -n "$ZIP" ]; then
+              mkdir -p _src && unzip -q "$ZIP" -d _src
+              if [ ! -f _src/FreeMusicBox.xcodeproj/project.pbxproj ]; then
+                INNER=$(find _src -maxdepth 3 -name "project.pbxproj" -path "*FreeMusicBox.xcodeproj*" | head -1)
+                ROOT_DIR=$(dirname $(dirname "$INNER"))
+                cp -R "$ROOT_DIR"/. .
+              else
+                cp -R _src/. .
+              fi
+            fi
+          fi
+          ls -la
+          test -f FreeMusicBox.xcodeproj/project.pbxproj
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "15.4"
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcodebuild -list -project FreeMusicBox.xcodeproj
+
+      # ---------- 1. 未签名构建（不需要账号，永远执行） ----------
+      - name: Build unsigned .app
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project FreeMusicBox.xcodeproj \
+            -scheme FreeMusicBox \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" 2>&1 | tee build.log
+
+      - name: Package unsigned .ipa
+        run: |
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          echo "app: $APP_PATH"
+          rm -rf out Payload
+          mkdir -p out/Payload
+          cp -R "$APP_PATH" out/Payload/
+          cd out
+          zip -qry FreeMusicBox-unsigned.ipa Payload
+          cd ..
+          cp -R "$APP_PATH" out/
+          ls -lh out
+
+      - name: Upload unsigned ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: FreeMusicBox-unsigned-ipa
+          path: out/FreeMusicBox-unsigned.ipa
+          if-no-files-found: error
+
+      # ---------- 2. 导入签名素材（选了签名模式且配置了 secrets 才执行） ----------
+      - name: Import signing certificate & profile
+        if: ${{ (github.event.inputs.mode || 'unsigned') != 'unsigned' }}
+        env:
+          P12_BASE64: ${{ secrets.P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          PROFILE_BASE64: ${{ secrets.MOBILEPROVISION_BASE64 }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${P12_BASE64:-}" ]; then
+            echo "::error::缺少 secret P12_BASE64（见 SIGNING.md 第 3 步）"
+            exit 1
+          fi
+          KEYCHAIN_PW="${KEYCHAIN_PASSWORD:-buildkeychain}"
+          echo "$P12_BASE64" | base64 --decode > /tmp/dist.p12
+          echo "$PROFILE_BASE64" | base64 --decode > /tmp/profile.mobileprovision
+
+          security create-keychain -p "$KEYCHAIN_PW" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "$KEYCHAIN_PW" build.keychain
+          security set-keychain-settings -lut 3600 build.keychain
+          security import /tmp/dist.p12 -k build.keychain -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PW" build.keychain
+
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          cp /tmp/profile.mobileprovision ~/Library/MobileDevice/Provisioning\ Profiles/
+
+          security find-identity -v -p codesigning build.keychain
+
+      # ---------- 3. 归档 + 导出签名 ipa ----------
+      - name: Archive & export signed ipa
+        if: ${{ (github.event.inputs.mode || 'unsigned') != 'unsigned' }}
+        env:
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+          PROFILE_NAME: ${{ secrets.PROFILE_NAME }}
+          BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
+          MODE: ${{ github.event.inputs.mode }}
+        run: |
+          set -euo pipefail
+          BID="${BUNDLE_ID:-com.haoyu.freemusic.ios}"
+          METHOD="$MODE"
+          CERT="Apple Development"
+          if [ "$METHOD" = "ad-hoc" ] || [ "$METHOD" = "app-store" ]; then
+            CERT="iPhone Distribution"
+          fi
+
+          xcodebuild archive \
+            -project FreeMusicBox.xcodeproj \
+            -scheme FreeMusicBox \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/FreeMusicBox.xcarchive \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            PRODUCT_BUNDLE_IDENTIFIER="$BID" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME"
+
+          cat > /tmp/ExportOptions.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>${METHOD}</string>
+            <key>teamID</key><string>${TEAM_ID}</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>${CERT}</string>
+            <key>stripSwiftSymbols</key><true/>
+            <key>compileBitcode</key><false/>
+            <key>destination</key><string>export</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${BID}</key><string>${PROFILE_NAME}</string>
+            </dict>
+          </dict>
+          </plist>
+          PLIST
+
+          xcodebuild -exportArchive \
+            -archivePath build/FreeMusicBox.xcarchive \
+            -exportPath out-signed \
+            -exportOptionsPlist /tmp/ExportOptions.plist
+
+          ls -lh out-signed
+
+      - name: Upload signed ipa
+        if: ${{ (github.event.inputs.mode || 'unsigned') != 'unsigned' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: FreeMusicBox-signed-ipa
+          path: out-signed/*.ipa
+          if-no-files-found: error
+
+      # ---------- 4. 发布到 GitHub Release（一个步骤，避免重复创建） ----------
+      - name: Publish ipa to Release
+        if: ${{ always() && github.event_name == 'push' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "FreeMusicBox iOS 构建 #${GITHUB_RUN_NUMBER}" \
+            --notes "未签名 ipa：用爱思助手/Sideloadly/AltStore 配合 Apple ID 签名后安装（免费证书 7 天有效）。签名步骤见仓库 SIGNING.md。" || true
+          [ -f out/FreeMusicBox-unsigned.ipa ] && gh release upload "$TAG" out/FreeMusicBox-unsigned.ipa --repo "$GITHUB_REPOSITORY" --clobber || true
+          [ -f build.log ] && gh release upload "$TAG" build.log --repo "$GITHUB_REPOSITORY" --clobber || true
+          echo "release tag: $TAG"
