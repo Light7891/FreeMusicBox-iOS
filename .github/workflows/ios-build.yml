@@ -64,7 +64,7 @@ jobs:
         run: |
           DIR="FreeMusicBox/Assets.xcassets/AppIcon.appiconset"
           if [ -f "$DIR/AppIcon-1024.png.b64" ]; then
-            base64 --decode "$DIR/AppIcon-1024.png.b64" > "$DIR/AppIcon-1024.png"
+            python3 -c "import base64;open('$DIR/AppIcon-1024.png','wb').write(base64.b64decode(open('$DIR/AppIcon-1024.png.b64').read()))"
             python3 -c "import json;p='$DIR/Contents.json';d=json.load(open(p));[i.update({'filename':'AppIcon-1024.png'}) for i in d.get('images',[])];json.dump(d,open(p,'w'),indent=2)"
             sips -z 1024 1024 "$DIR/AppIcon-1024.png" >/dev/null 2>&1 || true
             echo "icon restored"
