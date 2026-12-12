@@ -99,7 +99,7 @@ final class DownloadManager {
         if !s.artist.isEmpty { title += " - " + s.artist }
         var cleaned = ""
         for ch in title {
-            if "\\\/:*?\"<>|".contains(ch) {
+            if "\\/:*?\"<>|".contains(ch) {
                 cleaned.append("_")
             } else {
                 cleaned.append(ch)
