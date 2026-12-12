@@ -146,7 +146,10 @@ enum Netease {
         for s in services {
             guard let body = try? await get(s) else { continue }
             let url = extractUrl(body)
-            if !url.isEmpty && (await Api.probe(url) || url.contains("music.163.com")) {
+            if url.isEmpty { continue }
+            // await 不能放进 && / || 的 autoclosure，先算好再判
+            let probed = await Api.probe(url)
+            if probed || url.contains("music.163.com") {
                 return url
             }
         }
